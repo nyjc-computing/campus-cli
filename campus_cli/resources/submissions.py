@@ -1,6 +1,7 @@
 """Submission commands (campus-cli#4 Phases A and C)."""
 
 import json
+from pathlib import Path
 
 import typer
 from rich.console import Console
@@ -29,6 +30,32 @@ def _iso(value):
     return value.isoformat() if hasattr(value, "isoformat") else value
 
 
+def _response_to_json(response) -> dict:
+    """Project one Response model to plain dicts (#124): the SDK models
+    are dataclasses, which json.dumps rejects. Raw dicts pass through
+    (older SDK versions deserialize to dicts)."""
+    if isinstance(response, dict):
+        return response
+    return {
+        "question_id": response.question_id,
+        "response_text": response.response_text,
+        "question_type": getattr(response, "question_type", None),
+        "response_data": getattr(response, "response_data", None),
+    }
+
+
+def _feedback_to_json(feedback) -> dict:
+    """Project one Feedback model to plain dicts (#124)."""
+    if isinstance(feedback, dict):
+        return feedback
+    return {
+        "question_id": feedback.question_id,
+        "feedback_text": feedback.feedback_text,
+        "teacher_id": feedback.teacher_id,
+        "created_at": _iso(getattr(feedback, "created_at", None)),
+    }
+
+
 def _format_submission(submission) -> dict:
     """Project a Submission model into display/JSON fields."""
     return {
@@ -39,8 +66,8 @@ def _format_submission(submission) -> dict:
         "submitted_at": _iso(submission.submitted_at),
         "created_at": _iso(submission.created_at),
         "updated_at": _iso(submission.updated_at),
-        "responses": submission.responses or [],
-        "feedback": submission.feedback or [],
+        "responses": [_response_to_json(r) for r in submission.responses or []],
+        "feedback": [_feedback_to_json(f) for f in submission.feedback or []],
     }
 
 
@@ -58,6 +85,21 @@ def _print_submission(s: dict) -> None:
         f"[bold]Responses:[/bold] {len(s['responses'])} · "
         f"[bold]Feedback:[/bold] {len(s['feedback'])}"
     )
+    # One line per response (#125): operators can see WHICH question
+    # carries a canonical payload and how big it is without --json
+    # (the full response_data comes out via --json).
+    for r in s["responses"]:
+        if not isinstance(r, dict):
+            continue
+        data = r.get("response_data")
+        shape = (
+            " · response_data: "
+            + ", ".join(f"{k} ({len(json.dumps(v))} bytes)" for k, v in data.items())
+            if isinstance(data, dict) and data
+            else ""
+        )
+        qtype = r.get("question_type") or "free-response"
+        console.print(f"  {r.get('question_id')}: {qtype}{shape}")
 
 
 def _print_submission_table(submissions: list[dict]) -> None:
@@ -423,31 +465,105 @@ def submission_new(
 def responses_add(
     submission_id: str = typer.Option(..., "--submission-id", help="Submission ID"),
     question_id: str = typer.Option(..., "--question-id", help="Question ID"),
-    response_text: str = typer.Option(
-        ..., "--response-text", help="The student's response text"
+    response_text: str | None = typer.Option(
+        None, "--response-text", help="The student's response text"
+    ),
+    response_data_file: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--response-data-file",
+        help=(
+            "File whose contents become the canonical response_data"
+            " payload ({'html': …} for document questions, {'text': …}"
+            " otherwise); keeps multi-KB snapshots off the argv"
+        ),
+    ),
+    question_type: str | None = typer.Option(
+        None,
+        "--question-type",
+        help=(
+            "Question type id for --response-data-file (e.g. document,"
+            " free-response); shapes the payload and is stored with the"
+            " response"
+        ),
     ),
     dry_run: bool = dry_run_option(),
 ) -> None:
-    """Add or update a response to one question (upsert)."""
+    """Add or update a response to one question (upsert).
+
+    Text answers use --response-text; canonical answer payloads
+    (document snapshots, #533) use --response-data-file together with
+    --question-type (#125).
+    """
+    if bool(response_text) == bool(response_data_file):
+        print_error(
+            "Provide exactly one of --response-text or --response-data-file."
+        )
+        raise typer.Exit(1)
+    if response_data_file is not None and not question_type:
+        print_error("--response-data-file requires --question-type.")
+        raise typer.Exit(1)
+
+    contents: str | None = None
+    if response_data_file is not None:
+        try:
+            contents = response_data_file.read_text(encoding="utf-8")
+        except OSError as e:
+            print_error(f"Cannot read '{response_data_file}': {e}")
+            raise typer.Exit(1) from e
+
     if dry_run:
-        print_python_api(
-            "campus submission responses add",
-            [
-                "responses = campus.api.submissions["
-                f"{submission_id!r}].responses",
+        if response_text is not None:
+            call = [
                 "responses.add(",
                 f"    question_id={question_id!r},",
                 f"    response_text={response_text!r},",
                 ")",
-            ],
+            ]
+        else:
+            payload = {
+                "question_id": question_id,
+                "question_type": question_type,
+                "response_data": (
+                    {"html": contents}
+                    if question_type == "document"
+                    else {"text": contents}
+                ),
+            }
+            call = [
+                "# no typed helper for response_data yet (campus-cli#125)",
+                "responses._post_json(responses.make_path(), json=",
+                f"    {payload!r},",
+                ")",
+            ]
+        print_python_api(
+            "campus submission responses add",
+            ["responses = campus.api.submissions["
+             f"{submission_id!r}].responses"]
+            + call,
         )
         return
 
     try:
         api = get_api_client()
-        api.api_submissions[submission_id].responses.add(
-            question_id=question_id, response_text=response_text
-        )
+        resource = api.api_submissions[submission_id].responses
+        if response_text is not None:
+            resource.add(question_id=question_id, response_text=response_text)
+        else:
+            # The SDK's typed helper carries only response_text
+            # (campus-api-python); the server route accepts the full
+            # payload (campus/campus/api/routes/submissions.py), so
+            # drop to the resource HTTP helper — the same primitive the
+            # prod snapshot heals use.
+            payload: dict = {
+                "question_id": question_id,
+                "question_type": question_type,
+                "response_data": (
+                    {"html": contents}
+                    if question_type == "document"
+                    else {"text": contents}
+                ),
+            }
+            resource._post_json(resource.make_path(), json=payload)
         print_success(
             f"Response to '{question_id}' recorded on submission"
             f" '{submission_id}'."
