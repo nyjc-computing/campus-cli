@@ -1260,7 +1260,7 @@ Submission responses
 
 ### `campus submission responses add`
 
-Add or update a response to one question (upsert).
+Add or update a response to one question (upsert). Text answers use --response-text; canonical answer payloads (document snapshots, #533) use --response-data-file together with --question-type (#125).
 
 ```
 campus submission responses add [OPTIONS]
@@ -1270,7 +1270,9 @@ Arguments/options:
 
 - `--submission-id`, text, required — Submission ID.
 - `--question-id`, text, required — Question ID.
-- `--response-text`, text, required — The student's response text.
+- `--response-text`, text — The student's response text.
+- `--response-data-file`, path — File whose contents become the canonical response_data payload ({'html': …} for document questions, {'text': …} otherwise); keeps multi-KB snapshots off the argv.
+- `--question-type`, text — Question type id for --response-data-file (e.g. document, free-response); shapes the payload and is stored with the response.
 - `--dry-run` — Show the equivalent Python API code without calling the API.
 
 ### `campus submission submit`
